@@ -1755,12 +1755,14 @@ pub async fn history_delete_session(
     source: String,
     project_key: String,
 ) -> Result<(), String> {
+    let source = source.trim().to_lowercase();
+    if source == "opencode" {
+        delete_opencode_session(&file_path).await?;
+        invalidate_history_caches();
+        return Ok(());
+    }
     tokio::task::spawn_blocking(move || {
         let roots = history_roots(claude_config_dir, codex_config_dir, grok_session_root);
-        let source = source.trim().to_lowercase();
-        if !matches!(source.as_str(), "claude" | "codex") {
-            return Err("unsupported_history_mutation_source".to_string());
-        }
         let file_ref = validate_session_file_ref(&file_path, &source, &project_key, &roots)?;
         ensure_source_mutation_unlocked(&source)?;
         delete_session_tree(&file_ref)?;
@@ -5744,6 +5746,58 @@ async fn open_opencode_database(path: &Path) -> Result<SqliteConnection, String>
         .map_err(|err| err.to_string())?;
     validate_opencode_schema(&mut conn).await?;
     Ok(conn)
+}
+
+async fn delete_opencode_session(file_path: &str) -> Result<(), String> {
+    ensure_source_mutation_unlocked("opencode")?;
+    let (db_path, session_id) =
+        parse_opencode_session_locator(file_path).ok_or_else(|| "invalid_session_file".to_string())?;
+    if !path_equals_lenient(&db_path, &resolve_opencode_database_path()) {
+        return Err("session_file_outside_history_scope".to_string());
+    }
+    delete_opencode_session_rows(&db_path, &session_id).await
+}
+
+async fn delete_opencode_session_rows(db_path: &Path, session_id: &str) -> Result<(), String> {
+    if !db_path.is_file() {
+        return Err("opencode_database_not_found".to_string());
+    }
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    validate_opencode_schema(&mut conn).await?;
+
+    let parts_deleted = sqlx::query("DELETE FROM part WHERE session_id = ?1")
+        .bind(session_id)
+        .execute(&mut conn)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected();
+    let messages_deleted = sqlx::query("DELETE FROM message WHERE session_id = ?1")
+        .bind(session_id)
+        .execute(&mut conn)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected();
+    let sessions_deleted = sqlx::query("DELETE FROM session WHERE id = ?1")
+        .bind(session_id)
+        .execute(&mut conn)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected();
+    if sessions_deleted == 0 {
+        return Err("session_file_not_found".to_string());
+    }
+    debug!(
+        "history delete opencode session: session_id={} messages_deleted={} parts_deleted={}",
+        session_id, messages_deleted, parts_deleted
+    );
+    Ok(())
 }
 
 async fn validate_opencode_schema(conn: &mut SqliteConnection) -> Result<(), String> {
@@ -14762,6 +14816,64 @@ mod tests {
         assert_eq!(parsed.computed.stats.cache_creation_tokens, 2);
         assert_eq!(parsed.tool_events.len(), 1);
         assert_eq!(parsed.tool_events[0].name, "Edit");
+    }
+
+    #[tokio::test]
+    async fn delete_opencode_session_rows_removes_target_session_and_keeps_others() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("opencode.db");
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        for stmt in [
+            "CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, title TEXT, slug TEXT, time_created REAL, time_updated REAL)",
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created REAL, time_updated REAL, data TEXT NOT NULL)",
+            "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created REAL, time_updated REAL, data TEXT NOT NULL)",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO session(id, directory, title, slug, time_created, time_updated) VALUES ('ses_1','C:/a','T1','s',1,2),('ses_2','C:/b','T2','s',3,4)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO message(id, session_id, time_created, time_updated, data) VALUES ('msg_1','ses_1',1,2,'{}'),('msg_2','ses_1',3,4,'{}'),('msg_3','ses_2',5,6,'{}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) VALUES ('p1','msg_1','ses_1',1,2,'{}'),('p2','msg_1','ses_1',3,4,'{}'),('p3','msg_3','ses_2',5,6,'{}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+
+        delete_opencode_session_rows(&db_path, "ses_1").await.unwrap();
+
+        let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+            .await
+            .unwrap();
+        let remaining_sessions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session").fetch_one(&mut conn).await.unwrap();
+        let remaining_messages: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM message").fetch_one(&mut conn).await.unwrap();
+        let remaining_parts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM part").fetch_one(&mut conn).await.unwrap();
+        assert_eq!(remaining_sessions, 1);
+        assert_eq!(remaining_messages, 1);
+        assert_eq!(remaining_parts, 1);
+        conn.close().await.unwrap();
+
+        let err = expect_string_err(delete_opencode_session_rows(&db_path, "ses_1").await);
+        assert_eq!(err, "session_file_not_found");
     }
 
     #[test]

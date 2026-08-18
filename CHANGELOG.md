@@ -1,5 +1,12 @@
 # Changelog
 
+## [V1.3.7] - 2026-08-18
+
+### 历史会话删除兼容
+
+- 修复历史会话删除在 OpenCode 会话上失败并提示 `unsupported_history_mutation_source` 的问题：删除逻辑不再使用 `claude | codex` 写死白名单，改为识别所有已登记的历史来源；对 SQLite 存储的 OpenCode 会话单独走数据库删除（按 `part -> message -> session` 顺序清理并校验默认 `opencode.db` 定位符），对其他文件型 CLI（Claude/Codex/Gemini/Copilot/Antigravity/Grok/Pi/Kiro/Cursor）复用原文件删除链路，未知来源继续由路径校验拒绝。
+- 为 OpenCode 会话删除新增单元测试，覆盖目标会话行与其 message/part 关联行删除、其他会话保留以及重复删除返回 `session_file_not_found`。
+
 ## [V1.3.7] - 2026-08-16
 
 ### OpenCode 会话兼容
