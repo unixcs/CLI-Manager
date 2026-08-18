@@ -188,9 +188,6 @@ export function buildHistoryResumeCommand(
   if (session.source === "pi") {
     return appendSessionCliArgs(`pi --session ${sessionId}`, "pi", project);
   }
-  if (session.source === "opencode") {
-    return appendSessionCliArgs(`opencode --session ${sessionId}`, "opencode", project);
-  }
   if (session.source === "claude") {
     return appendResumeCliArgs(`claude --resume ${sessionId}`, "claude", project);
   }
